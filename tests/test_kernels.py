@@ -187,8 +187,31 @@ def test_glue_and_moe() -> None:
     assert float(mx.max(mx.abs(c_pf - c_ref)).item()) < 1e-3
 
 
+def test_moe_prefill_3bit_and_4bit() -> None:
+    from inkling_mlx.kernels.moe import inkling_moe_fused
+    from inkling_mlx.kernels.moe_prefill import inkling_moe_prefill
+
+    mx.random.seed(123)
+    t_len = 136
+    x = mx.random.normal((t_len, 2304), dtype=mx.float16) * 0.2
+    top_idx = mx.random.randint(0, 128, (t_len, 8)).astype(mx.int32)
+    top_w = mx.softmax(mx.random.normal((t_len, 8), dtype=mx.float32), axis=-1)
+    gu_fp = mx.random.normal((128, 2304, 2304), dtype=mx.float16) * 0.05
+    dn_fp = mx.random.normal((128, 2304, 1152), dtype=mx.float16) * 0.05
+
+    for bits in (3, 4):
+        gu_q, gu_s, gu_b = mx.quantize(gu_fp, group_size=64, bits=bits, mode="affine")
+        dn_q, dn_s, dn_b = mx.quantize(dn_fp, group_size=64, bits=bits, mode="affine")
+        ref = inkling_moe_fused(x, top_idx, top_w, gu_q, gu_s, gu_b, dn_q, dn_s, dn_b, bits=bits, group_size=64)
+        ker = inkling_moe_prefill(x, top_idx, top_w, gu_q, gu_s, gu_b, dn_q, dn_s, dn_b, bits=bits)
+        mx.eval(ref, ker)
+        max_err = float(mx.max(mx.abs(ker - ref)).item())
+        assert max_err < 1e-2, f"bits={bits} max_err={max_err}"
+
+
 if __name__ == "__main__":
     test_inkling_flash_attn()
     test_dflash2_attn_and_conv()
     test_glue_and_moe()
+    test_moe_prefill_3bit_and_4bit()
     print("ALL KERNEL TESTS PASSED")

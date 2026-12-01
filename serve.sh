@@ -8,6 +8,8 @@
 # Environment overrides:
 #   INKLING_MODEL_DIR   converted target model directory
 #   INKLING_DRAFT_DIR   converted DFlash2 drafter directory
+#   INKLING_MAX_CTX     context tokens, or "auto" (default) for the largest value
+#                       that fits model context_length and this machine's RAM
 #   INKLING_PYTHON      Python interpreter that has mlx installed
 #   HOST / PORT / REASONING_EFFORT
 set -euo pipefail
@@ -18,9 +20,29 @@ cd "$SCRIPT_DIR"
 MODE="${1:-auto}"
 shift || true
 
-PYTHON="${INKLING_PYTHON:-${PYTHON_BIN:-python3}}"
-MODEL_DIR="${INKLING_MODEL_DIR:-$SCRIPT_DIR/models/inkling2-mlx-4bit}"
-DRAFT_DIR="${INKLING_DRAFT_DIR:-$SCRIPT_DIR/models/inkling2-dflash2-q8}"
+PYTHON="${INKLING_PYTHON:-${PYTHON_BIN:-}}"
+if [[ -z "$PYTHON" ]]; then
+  if [[ -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
+    PYTHON="$SCRIPT_DIR/.venv/bin/python"
+  else
+    PYTHON="python3"
+  fi
+fi
+if [[ -n "${INKLING_MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$INKLING_MODEL_DIR"
+elif [[ -d "$SCRIPT_DIR/models/inkling2-mlx-3bit" ]]; then
+  MODEL_DIR="$SCRIPT_DIR/models/inkling2-mlx-3bit"
+else
+  MODEL_DIR="$SCRIPT_DIR/models/inkling2-mlx-4bit"
+fi
+
+if [[ -n "${INKLING_DRAFT_DIR:-}" ]]; then
+  DRAFT_DIR="$INKLING_DRAFT_DIR"
+elif [[ -d "$SCRIPT_DIR/models/inkling2-dflash2-q4" ]]; then
+  DRAFT_DIR="$SCRIPT_DIR/models/inkling2-dflash2-q4"
+else
+  DRAFT_DIR="$SCRIPT_DIR/models/inkling2-dflash2-q8"
+fi
 
 if [[ ! -f "$SCRIPT_DIR/inkling_mlx/_ggml_dequant.dylib" ]]; then
   echo "[serve] missing inkling_mlx/_ggml_dequant.dylib, building it"
@@ -38,7 +60,8 @@ exec "$PYTHON" -m inkling_mlx.server \
   --model "$MODEL_DIR" \
   --draft "$DRAFT_DIR" \
   --mode "$MODE" \
+  --max-ctx "${INKLING_MAX_CTX:-auto}" \
   --port "${PORT:-8080}" \
   --host "${HOST:-127.0.0.1}" \
-  --reasoning-effort "${REASONING_EFFORT:-none}" \
+  --reasoning-effort "${REASONING_EFFORT:-medium}" \
   "$@"

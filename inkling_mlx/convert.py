@@ -461,6 +461,7 @@ def main() -> None:
     p.add_argument("--moe-bits", type=int, default=4)
     p.add_argument("--attn-bits", type=int, default=8)
     p.add_argument("--embed-bits", type=int, default=8)
+    p.add_argument("--draft-bits", type=int, default=8)
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--skip-target", action="store_true")
     p.add_argument("--skip-draft", action="store_true")
@@ -469,7 +470,7 @@ def main() -> None:
 
     if not args.skip_draft:
         convert_draft(
-            args.draft_gguf, args.draft_out, bits=8, group_size=args.group_size
+            args.draft_gguf, args.draft_out, bits=args.draft_bits, group_size=args.group_size
         )
     if not args.skip_target:
         convert_target(

@@ -50,6 +50,38 @@ class InklingTokenizer:
     def _raise_exception(msg: str) -> None:
         raise ValueError(msg)
 
+    @staticmethod
+    def _canonicalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Parse JSON-string tool_call arguments into dicts for the Inkling2 template."""
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            tcs = msg.get("tool_calls")
+            if not isinstance(tcs, list):
+                out.append(msg)
+                continue
+            new_tcs: list[dict[str, Any]] = []
+            changed = False
+            for tc in tcs:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    raw_args = fn["arguments"].strip()
+                    if not raw_args:
+                        parsed: Any = {}
+                    else:
+                        try:
+                            parsed = json.loads(raw_args)
+                        except json.JSONDecodeError:
+                            parsed = {"_raw": raw_args}
+                    if isinstance(parsed, dict):
+                        new_tc = dict(tc)
+                        new_tc["function"] = {**fn, "arguments": parsed}
+                        new_tcs.append(new_tc)
+                        changed = True
+                        continue
+                new_tcs.append(tc)
+            out.append({**msg, "tool_calls": new_tcs} if changed else msg)
+        return out
+
     def apply_chat_template(
         self,
         messages: list[dict[str, Any]],
@@ -60,7 +92,7 @@ class InklingTokenizer:
         if self._template is None:
             raise RuntimeError("No chat_template found in tokenizer_config.json")
         rendered = self._template.render(
-            messages=messages,
+            messages=self._canonicalize_messages(messages),
             tools=tools,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,

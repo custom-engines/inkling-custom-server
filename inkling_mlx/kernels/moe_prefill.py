@@ -1,4 +1,4 @@
-"""High-throughput simdgroup_matrix 4-bit grouped MoE kernels for prefill (T >= 64)."""
+"""High-throughput simdgroup_matrix 3-bit/4-bit grouped MoE kernels for prefill (T >= 64)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,29 @@ _HEADER = r"""
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
+
+inline void unpack32_3bit(
+    const device uint *w,
+    half s,
+    half b,
+    threadgroup half *dst,
+    uint stride
+) {
+    uint w0 = w[0];
+    uint w1 = w[1];
+    uint w2 = w[2];
+    for (uint j = 0; j < 10; ++j) {
+        dst[j * stride] = (half)((w0 >> (3 * j)) & 7u) * s + b;
+    }
+    dst[10 * stride] = (half)(((w0 >> 30) | (w1 << 2)) & 7u) * s + b;
+    for (uint j = 0; j < 10; ++j) {
+        dst[(11 + j) * stride] = (half)((w1 >> (1 + 3 * j)) & 7u) * s + b;
+    }
+    dst[21 * stride] = (half)(((w1 >> 31) | (w2 << 1)) & 7u) * s + b;
+    for (uint j = 0; j < 10; ++j) {
+        dst[(22 + j) * stride] = (half)((w2 >> (2 + 3 * j)) & 7u) * s + b;
+    }
+}
 """
 
 # Step 1: Plan M-tiles of size BM across sorted expert ids (sorted_exp: [M_tot] int32).
@@ -339,14 +362,243 @@ _DN_SGMM_SOURCE = r"""
     }
 """
 
-_KERNELS = None
+_GU_SGMM_3BIT_SOURCE = r"""
+    uint tid = thread_position_in_threadgroup.x; // 0..127
+    uint sgid = tid >> 5;                         // 0..3
+    uint m_tile = threadgroup_position_in_grid.x;
+    uint n_tile = threadgroup_position_in_grid.y; // 0..35 (1152 / 32 = 36)
+
+    if ((int)m_tile >= total_tiles[0]) return;
+
+    int e = tile_exp[m_tile];
+    int m_beg = tile_beg[m_tile];
+    int m_len = tile_len[m_tile];
+    uint n_base = n_tile * 32;
+
+    threadgroup half tg_A[32 * 72];
+    threadgroup half tg_Bg[64 * 40];
+    threadgroup half tg_Bu[64 * 40];
+
+    uint sg_m = (sgid >> 1) * 16;
+    uint sg_n = (sgid & 1) * 16;
+
+    simdgroup_float8x8 acc_g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_g01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_g10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_g11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    simdgroup_float8x8 acc_u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    // 3-bit packed: 36 groups * 6 uint32/group = 216 uint32 per row
+    uint e_wq_g = ((uint)e * 2304 + n_base) * 216;
+    uint e_wq_u = ((uint)e * 2304 + n_base + 1152) * 216;
+    uint e_sb_g = ((uint)e * 2304 + n_base) * 36;
+    uint e_sb_u = ((uint)e * 2304 + n_base + 1152) * 36;
+
+    uint a_row = tid >> 2;
+    uint a_col4 = (tid & 3) * 16;
+    int tok_for_row = ((int)a_row < m_len) ? tok_idx[m_beg + (int)a_row] : -1;
+
+    // 128 threads = 32 rows * 2 halves (32 elems each) * 2 matrices (gate/up)
+    uint br = tid & 31;
+    uint half_grp = (tid >> 5) & 1;
+    uint is_up = tid >> 6;
+    uint bk = half_grp * 32;
+
+    for (uint grp = 0; grp < 36; ++grp) {
+        uint k_base = grp * 64;
+
+        if (tok_for_row >= 0) {
+            uint x_off = (uint)tok_for_row * 2304 + k_base + a_col4;
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 0)  = *(const device half4 *)(X + x_off + 0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 4)  = *(const device half4 *)(X + x_off + 4);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 8)  = *(const device half4 *)(X + x_off + 8);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 12) = *(const device half4 *)(X + x_off + 12);
+        } else {
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 0)  = half4(0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 4)  = half4(0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 8)  = half4(0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 12) = half4(0);
+        }
+
+        uint w_base = (is_up ? e_wq_u : e_wq_g) + br * 216 + grp * 6 + half_grp * 3;
+        uint sb_idx = (is_up ? e_sb_u : e_sb_g) + br * 36 + grp;
+        threadgroup half *tg_dst = (is_up ? tg_Bu : tg_Bg) + bk * 40 + br;
+        unpack32_3bit(W_q + w_base, W_s[sb_idx], W_b[sb_idx], tg_dst, 40);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0; ks < 64; ks += 8) {
+            simdgroup_half8x8 a0, a1;
+            simdgroup_load(a0, tg_A + (sg_m + 0) * 72 + ks, 72);
+            simdgroup_load(a1, tg_A + (sg_m + 8) * 72 + ks, 72);
+
+            simdgroup_half8x8 bg0, bg1, bu0, bu1;
+            simdgroup_load(bg0, tg_Bg + ks * 40 + (sg_n + 0), 40);
+            simdgroup_load(bg1, tg_Bg + ks * 40 + (sg_n + 8), 40);
+            simdgroup_load(bu0, tg_Bu + ks * 40 + (sg_n + 0), 40);
+            simdgroup_load(bu1, tg_Bu + ks * 40 + (sg_n + 8), 40);
+
+            simdgroup_multiply_accumulate(acc_g00, a0, bg0, acc_g00);
+            simdgroup_multiply_accumulate(acc_g01, a0, bg1, acc_g01);
+            simdgroup_multiply_accumulate(acc_g10, a1, bg0, acc_g10);
+            simdgroup_multiply_accumulate(acc_g11, a1, bg1, acc_g11);
+
+            simdgroup_multiply_accumulate(acc_u00, a0, bu0, acc_u00);
+            simdgroup_multiply_accumulate(acc_u01, a0, bu1, acc_u01);
+            simdgroup_multiply_accumulate(acc_u10, a1, bu0, acc_u10);
+            simdgroup_multiply_accumulate(acc_u11, a1, bu1, acc_u11);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float * tg_out_g = (threadgroup float *)tg_Bg;
+    threadgroup float * tg_out_u = (threadgroup float *)tg_Bu;
+
+    simdgroup_store(acc_g00, tg_out_g + (sg_m + 0) * 32 + (sg_n + 0), 32);
+    simdgroup_store(acc_g01, tg_out_g + (sg_m + 0) * 32 + (sg_n + 8), 32);
+    simdgroup_store(acc_g10, tg_out_g + (sg_m + 8) * 32 + (sg_n + 0), 32);
+    simdgroup_store(acc_g11, tg_out_g + (sg_m + 8) * 32 + (sg_n + 8), 32);
+
+    simdgroup_store(acc_u00, tg_out_u + (sg_m + 0) * 32 + (sg_n + 0), 32);
+    simdgroup_store(acc_u01, tg_out_u + (sg_m + 0) * 32 + (sg_n + 8), 32);
+    simdgroup_store(acc_u10, tg_out_u + (sg_m + 8) * 32 + (sg_n + 0), 32);
+    simdgroup_store(acc_u11, tg_out_u + (sg_m + 8) * 32 + (sg_n + 8), 32);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0; i < 8; ++i) {
+        uint elem = i * 128 + tid;
+        uint rm = elem >> 5;
+        uint cn = elem & 31;
+        if ((int)rm < m_len) {
+            float g = tg_out_g[elem];
+            float u = tg_out_u[elem];
+            float sg = 1.0f / (1.0f + metal::exp(-g));
+            float act = (4.0f * metal::precise::tanh(g * 0.25f)) * sg * (25.0f * metal::precise::tanh(u * 0.04f));
+            Act[(uint)(m_beg + (int)rm) * 1152 + n_base + cn] = (half)act;
+        }
+    }
+"""
+
+_DN_SGMM_3BIT_SOURCE = r"""
+    uint tid = thread_position_in_threadgroup.x; // 0..127
+    uint sgid = tid >> 5;                         // 0..3
+    uint m_tile = threadgroup_position_in_grid.x;
+    uint n_tile = threadgroup_position_in_grid.y; // 0..35 (2304 / 64 = 36)
+
+    if ((int)m_tile >= total_tiles[0]) return;
+
+    int e = tile_exp[m_tile];
+    int m_beg = tile_beg[m_tile];
+    int m_len = tile_len[m_tile];
+    uint n_base = n_tile * 64;
+
+    threadgroup half tg_A[32 * 72];
+    threadgroup half tg_B[64 * 72];
+
+    uint sg_m = (sgid >> 1) * 16;
+    uint sg_n = (sgid & 1) * 32;
+
+    simdgroup_float8x8 acc[2][4];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    // 3-bit packed: 18 groups * 6 uint32/group = 108 uint32 per row
+    uint e_wq = ((uint)e * 2304 + n_base) * 108;
+    uint e_sb = ((uint)e * 2304 + n_base) * 18;
+
+    uint a_row = tid >> 2;
+    uint a_col4 = (tid & 3) * 16;
+    bool a_valid = ((int)a_row < m_len);
+
+    // 128 threads = 64 rows * 2 halves (32 elems each)
+    uint br = tid >> 1;
+    uint half_grp = tid & 1;
+    uint bk = half_grp * 32;
+
+    for (uint grp = 0; grp < 18; ++grp) {
+        uint k_base = grp * 64;
+
+        if (a_valid) {
+            uint x_off = (uint)(m_beg + (int)a_row) * 1152 + k_base + a_col4;
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 0)  = *(const device half4 *)(Act + x_off + 0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 4)  = *(const device half4 *)(Act + x_off + 4);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 8)  = *(const device half4 *)(Act + x_off + 8);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 12) = *(const device half4 *)(Act + x_off + 12);
+        } else {
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 0)  = half4(0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 4)  = half4(0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 8)  = half4(0);
+            *(threadgroup half4 *)(tg_A + a_row * 72 + a_col4 + 12) = half4(0);
+        }
+
+        uint w_base = e_wq + br * 108 + grp * 6 + half_grp * 3;
+        uint sb_idx = e_sb + br * 18 + grp;
+        unpack32_3bit(W_q + w_base, W_s[sb_idx], W_b[sb_idx], tg_B + bk * 72 + br, 72);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0; ks < 64; ks += 8) {
+            simdgroup_half8x8 a0, a1;
+            simdgroup_load(a0, tg_A + (sg_m + 0) * 72 + ks, 72);
+            simdgroup_load(a1, tg_A + (sg_m + 8) * 72 + ks, 72);
+
+            simdgroup_half8x8 b0, b1, b2, b3;
+            simdgroup_load(b0, tg_B + ks * 72 + (sg_n + 0), 72);
+            simdgroup_load(b1, tg_B + ks * 72 + (sg_n + 8), 72);
+            simdgroup_load(b2, tg_B + ks * 72 + (sg_n + 16), 72);
+            simdgroup_load(b3, tg_B + ks * 72 + (sg_n + 24), 72);
+
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+            simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+            simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+            simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float * tg_out = (threadgroup float *)tg_B;
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            simdgroup_store(acc[i][j], tg_out + (sg_m + i * 8) * 64 + (sg_n + j * 8), 64);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0; i < 16; ++i) {
+        uint elem = i * 128 + tid;
+        uint rm = elem >> 6;
+        uint cn = elem & 63;
+        if ((int)rm < m_len) {
+            uint sorted_m = (uint)(m_beg + (int)rm);
+            uint orig_slot = (uint)order[sorted_m];
+            float wt = Top_w_flat[orig_slot];
+            Out_slots[orig_slot * 2304 + n_base + cn] = tg_out[elem] * wt;
+        }
+    }
+"""
+
+_PLAN_KERNEL = None
+_KERNELS: dict[int, tuple] = {}
 _BM_32 = None
 
 
-def _get_kernels():
-    global _KERNELS, _BM_32
-    if _KERNELS is None:
-        plan_k = mx.fast.metal_kernel(
+def _get_kernels(bits: int = 4):
+    global _PLAN_KERNEL, _BM_32
+    if _PLAN_KERNEL is None:
+        _PLAN_KERNEL = mx.fast.metal_kernel(
             name="inkling_moe_plan_tiles",
             input_names=["sorted_exp", "bm_arr"],
             output_names=["tile_exp", "tile_beg", "tile_len", "total_tiles"],
@@ -354,39 +606,45 @@ def _get_kernels():
             source=_PLAN_SOURCE,
             ensure_row_contiguous=True,
         )
+        _BM_32 = mx.array([32], dtype=mx.int32)
+    pair = _KERNELS.get(bits)
+    if pair is None:
+        gu_src = _GU_SGMM_SOURCE if bits == 4 else _GU_SGMM_3BIT_SOURCE
+        dn_src = _DN_SGMM_SOURCE if bits == 4 else _DN_SGMM_3BIT_SOURCE
         gu_k = mx.fast.metal_kernel(
-            name="inkling_moe_prefill_gu_situ",
+            name=f"inkling_moe_prefill_gu_situ_{bits}b",
             input_names=["X", "W_q", "W_s", "W_b", "tok_idx", "tile_exp", "tile_beg", "tile_len", "total_tiles"],
             output_names=["Act"],
             header=_HEADER,
-            source=_GU_SGMM_SOURCE,
+            source=gu_src,
             ensure_row_contiguous=True,
         )
         dn_k = mx.fast.metal_kernel(
-            name="inkling_moe_prefill_dn",
+            name=f"inkling_moe_prefill_dn_{bits}b",
             input_names=["Act", "W_q", "W_s", "W_b", "order", "Top_w_flat", "tile_exp", "tile_beg", "tile_len", "total_tiles"],
             output_names=["Out_slots"],
             header=_HEADER,
-            source=_DN_SGMM_SOURCE,
+            source=dn_src,
             ensure_row_contiguous=True,
         )
-        _BM_32 = mx.array([32], dtype=mx.int32)
-        _KERNELS = (plan_k, gu_k, dn_k)
-    return _KERNELS
+        pair = (gu_k, dn_k)
+        _KERNELS[bits] = pair
+    return _PLAN_KERNEL, pair[0], pair[1]
 
 
 def inkling_moe_prefill(
     x: mx.array,         # [T, 2304] float32 or float16
     top_idx: mx.array,   # [T, 8] int32
     top_w: mx.array,     # [T, 8] float32
-    gu_wq: mx.array,     # [128, 2304, 288] uint32
+    gu_wq: mx.array,     # [128, 2304, 288|216] uint32
     gu_s: mx.array,      # [128, 2304, 36] float16
     gu_b: mx.array,      # [128, 2304, 36] float16
-    dn_wq: mx.array,     # [128, 2304, 144] uint32
+    dn_wq: mx.array,     # [128, 2304, 144|108] uint32
     dn_s: mx.array,      # [128, 2304, 18] float16
     dn_b: mx.array,      # [128, 2304, 18] float16
+    bits: int = 4,
 ) -> mx.array:
-    """High-throughput simdgroup_matrix 4-bit grouped MoE for prefill."""
+    """High-throughput simdgroup_matrix 3-bit/4-bit grouped MoE for prefill."""
     t_len = x.shape[0]
     m_tot = t_len * 8
     xh = x.astype(mx.float16) if x.dtype != mx.float16 else x
@@ -400,7 +658,7 @@ def inkling_moe_prefill(
     bm = 32
     max_tiles = (m_tot + bm - 1) // bm + 128
 
-    plan_k, gu_k, dn_k = _get_kernels()
+    plan_k, gu_k, dn_k = _get_kernels(bits)
     tile_exp, tile_beg, tile_len, total_tiles = plan_k(
         inputs=[sorted_exp, _BM_32],
         grid=(128, 1, 1),

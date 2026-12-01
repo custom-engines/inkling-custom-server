@@ -65,6 +65,30 @@ def _rms_norm(x: mx.array, weight: mx.array | None, eps: float = 1e-6) -> mx.arr
 class Inkling2Cache:
     """Pre-allocated static-bucket KV + ShortConv state cache across 48 layer visits."""
 
+    @staticmethod
+    def layout(cfg: dict[str, Any]) -> tuple[int, list[bool], int]:
+        """Return (n_visits, is_swa_visit flags, n_phys) for a model config."""
+        n_phys = int(cfg["block_count"])
+        loop_start = int(cfg["loop_start"])
+        loop_end = int(cfg["loop_end"])
+        loop_count = int(cfg["loop_count"])
+        n_visits = n_phys + (loop_count - 1) * (loop_end - loop_start)
+        swa_pattern = [bool(x) for x in cfg["sliding_window_pattern"]]
+        is_swa_visit = [
+            swa_pattern[il if il < n_phys else loop_start + (il - n_phys) % (loop_end - loop_start)]
+            for il in range(n_visits)
+        ]
+        return n_visits, is_swa_visit, n_phys
+
+    @staticmethod
+    def kv_bytes_per_token(cfg: dict[str, Any]) -> int:
+        """FP16 K+V bytes stored per token by the full-attention layer visits."""
+        n_visits, is_swa_visit, _ = Inkling2Cache.layout(cfg)
+        n_full = sum(1 for il in range(n_visits) if not is_swa_visit[il])
+        n_head_kv = int(cfg["head_count_kv"][0])
+        head_dim = int(cfg["key_length"])
+        return n_full * n_head_kv * head_dim * 2 * 2
+
     def __init__(self, cfg: dict[str, Any], max_ctx: int = 32768, init_full_cap: int = 512):
         self.n_phys = int(cfg["block_count"])
         self.loop_start = int(cfg["loop_start"])
@@ -81,7 +105,8 @@ class Inkling2Cache:
 
         # SWA ring capacity: 1024 + 128 margin so verify rollback never overwrites active window
         self.swa_cap = self.n_swa + 128
-        self.full_cap = min(init_full_cap, max_ctx)
+        self.init_full_cap = min(init_full_cap, max_ctx)
+        self.full_cap = self.init_full_cap
         self.offset = 0
 
         self.is_swa_visit = [self.swa_pattern[self.phys_layer(il)] for il in range(self.n_visits)]
@@ -105,7 +130,11 @@ class Inkling2Cache:
         return self.loop_start + (visit_idx - self.n_phys) % (self.loop_end - self.loop_start)
 
     def reset(self) -> None:
+        shrank = self.full_cap > self.init_full_cap
         self.offset = 0
+        self.full_cap = self.init_full_cap
+        if hasattr(self, "_verify_conv"):
+            del self._verify_conv
         self.swa_pos = mx.full((self.swa_cap,), -1, dtype=mx.int32)
         self.full_pos = mx.arange(self.full_cap, dtype=mx.int32)
         self.k_cache = []
@@ -122,6 +151,24 @@ class Inkling2Cache:
             mx.zeros((3, self.n_embd), dtype=mx.float32) for _ in range(self.n_visits)
         ]
         self.conv_ffn = [mx.zeros((3, self.n_embd), dtype=mx.float32) for _ in range(self.n_visits)]
+        if shrank:
+            mx.clear_cache()
+
+    def reserve_full(self, cap: int) -> None:
+        """Allocate full-attention KV at `cap` in one step.
+
+        Unlike ensure_full_capacity(), this never holds an old and a new buffer of
+        comparable size at the same time, so startup memory stays flat.
+        """
+        if cap <= self.full_cap:
+            return
+        self.full_cap = cap
+        self.full_pos = mx.arange(cap, dtype=mx.int32)
+        for il in self.full_visits:
+            self.k_cache[il] = mx.zeros((self.n_head_kv, cap, self.head_dim), dtype=mx.float16)
+            self.v_cache[il] = mx.zeros((self.n_head_kv, cap, self.head_dim), dtype=mx.float16)
+        mx.eval(*self.k_cache, *self.v_cache, self.full_pos)
+        mx.clear_cache()
 
     def ensure_full_capacity(self, needed: int) -> None:
         if needed <= self.full_cap:
@@ -137,6 +184,10 @@ class Inkling2Cache:
             self.v_cache[il] = mx.concatenate([self.v_cache[il], pv], axis=1)
         self.full_cap = new_cap
         self.full_pos = mx.arange(new_cap, dtype=mx.int32)
+        # Materialize now and drop the pre-growth buffers, so the transient spike
+        # stays at one old step instead of old + new for every layer at once.
+        mx.eval(*self.k_cache, *self.v_cache, self.full_pos)
+        mx.clear_cache()
 
     def rollback(self, new_offset: int) -> None:
         self.offset = new_offset
@@ -219,24 +270,9 @@ class Inkling2LoopModel:
         for i in range(self.n_phys):
             p = f"blk.{i}"
             is_swa = self.swa_pattern[i]
+            in_loop = self.loop_start <= i < self.loop_end
             ld: dict[str, Any] = {
                 "is_swa": is_swa,
-                "wq": q(f"{p}.attn_q", self.attn_bits),
-                "wk": q(f"{p}.attn_k", self.attn_bits),
-                "wv": q(f"{p}.attn_v", self.attn_bits),
-                "wqgr": q_concat(
-                    [f"{p}.attn_q", f"{p}.attn_gate", f"{p}.attn_rel"], self.attn_bits
-                ),
-                "wqkvgr": q_concat(
-                    [
-                        f"{p}.attn_q",
-                        f"{p}.attn_k",
-                        f"{p}.attn_v",
-                        f"{p}.attn_gate",
-                        f"{p}.attn_rel",
-                    ],
-                    self.attn_bits,
-                ),
                 "wo": q(f"{p}.attn_output", self.attn_bits),
                 "attn_q_clip": raw[f"{p}.attn_q_clip.weight"].astype(mx.float32),
                 "attn_rel_clip": raw[f"{p}.attn_rel_clip.weight"].astype(mx.float32),
@@ -257,6 +293,23 @@ class Inkling2LoopModel:
                 "ffn_gate_up_exps": q(f"{p}.ffn_gate_up_exps", self.moe_bits),
                 "ffn_down_exps": q(f"{p}.ffn_down_exps", self.moe_bits),
             }
+            if is_swa and not in_loop:
+                ld["wqkvgr"] = q_concat(
+                    [
+                        f"{p}.attn_q",
+                        f"{p}.attn_k",
+                        f"{p}.attn_v",
+                        f"{p}.attn_gate",
+                        f"{p}.attn_rel",
+                    ],
+                    self.attn_bits,
+                )
+            else:
+                ld["wk"] = q(f"{p}.attn_k", self.attn_bits)
+                ld["wv"] = q(f"{p}.attn_v", self.attn_bits)
+                ld["wqgr"] = q_concat(
+                    [f"{p}.attn_q", f"{p}.attn_gate", f"{p}.attn_rel"], self.attn_bits
+                )
             if is_swa:
                 ld["attn_norm"] = raw[f"{p}.attn_norm.weight"].astype(mx.float32)
             else:
@@ -307,6 +360,7 @@ class Inkling2LoopModel:
                 elif isinstance(v, list):
                     for tup in v:
                         to_eval.extend(tup)
+        raw.clear()
         mx.eval(*to_eval)
 
     def _mix(self, block_norms: list[mx.array], cur: mx.array, query: mx.array) -> mx.array:
@@ -394,7 +448,7 @@ class Inkling2LoopModel:
                 _rms_norm(inputs[2], ld["attn_v_inp_norm"], self.rms_eps),
             ]
 
-        if is_swa and messages is None:
+        if "wqkvgr" in ld:
             qkvgr = ld["wqkvgr"].matmul(inputs[0])
             q_cur = qkvgr[:, :3072]
             k_proj = qkvgr[:, 3072:4096]
@@ -507,7 +561,7 @@ class Inkling2LoopModel:
                 bits=self.moe_bits,
                 group_size=self.group_size,
             )
-        elif t_len >= 128 and self.moe_bits == 4 and self.group_size == 64:
+        elif t_len >= 128 and self.moe_bits in (3, 4) and self.group_size == 64:
             moe_out = inkling_moe_prefill(
                 cur_norm,
                 top_idx,
@@ -518,6 +572,7 @@ class Inkling2LoopModel:
                 dn.weight,
                 dn.scales,
                 dn.biases,
+                bits=self.moe_bits,
             )
         elif t_len >= 128:
             # Fallback sorted tiled gather_qmm prefill path
@@ -621,9 +676,7 @@ class Inkling2LoopModel:
         t_len = tokens.shape[0]
         t_range = mx.arange(0, t_len, dtype=mx.int32)
         q_pos = start_pos_arr + t_range
-        swa_slots = (
-            q_pos % self.n_swa_cap if hasattr(self, "n_swa_cap") else q_pos % (self.n_swa + 128)
-        )
+        swa_slots = q_pos % (self.n_swa + 128)
         full_slots = q_pos
         n_kv_scan_swa = mx.minimum(start_pos_arr + t_len, self.n_swa + 128)
         n_kv_scan_full = start_pos_arr + t_len
