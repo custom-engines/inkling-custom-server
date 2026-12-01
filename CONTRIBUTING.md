@@ -26,8 +26,8 @@ python -m pytest -q tests
 Formatting and lint:
 
 ```bash
-ruff check .
-ruff format .
+ruff check . --fix     # import order and unused names; rules are pinned in pyproject.toml
+ruff format .          # optional: apply consistent wrapping
 ```
 
 ## What a good change looks like

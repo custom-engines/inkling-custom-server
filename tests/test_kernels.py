@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+
 import mlx.core as mx
 
 from inkling_mlx.kernels.attention import inkling_flash_attn, inkling_flash_attn_prefill
@@ -10,7 +11,6 @@ from inkling_mlx.kernels.dflash2_attn import dflash2_noncausal_attn
 from inkling_mlx.kernels.dflash2_conv import fused_dflash2_conv
 from inkling_mlx.kernels.glue import (
     fused_block_mix,
-    fused_clip_l2,
     fused_control_apply,
     fused_control_pair_norm,
     fused_control_prefill,

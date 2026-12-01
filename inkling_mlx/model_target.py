@@ -20,7 +20,8 @@ from inkling_mlx.kernels.glue import (
     fused_shortconv_l4,
     fused_shortconv_l4_prefill,
 )
-from inkling_mlx.kernels.moe import _get_kernels as _get_moe_kernels, inkling_moe_fused
+from inkling_mlx.kernels.moe import _get_kernels as _get_moe_kernels
+from inkling_mlx.kernels.moe import inkling_moe_fused
 from inkling_mlx.kernels.moe_prefill import inkling_moe_prefill
 
 
@@ -92,7 +93,6 @@ class Inkling2Cache:
         self.swa_pos = mx.full((self.swa_cap,), -1, dtype=mx.int32)
         self.full_pos = mx.arange(self.full_cap, dtype=mx.int32)
 
-        n_gqa = self.n_head_kv * self.head_dim
         self.conv_k: list[mx.array] = []
         self.conv_v: list[mx.array] = []
         self.conv_attn: list[mx.array] = []
@@ -118,7 +118,9 @@ class Inkling2Cache:
         n_gqa = self.n_head_kv * self.head_dim
         self.conv_k = [mx.zeros((3, n_gqa), dtype=mx.float32) for _ in range(self.n_visits)]
         self.conv_v = [mx.zeros((3, n_gqa), dtype=mx.float32) for _ in range(self.n_visits)]
-        self.conv_attn = [mx.zeros((3, self.n_embd), dtype=mx.float32) for _ in range(self.n_visits)]
+        self.conv_attn = [
+            mx.zeros((3, self.n_embd), dtype=mx.float32) for _ in range(self.n_visits)
+        ]
         self.conv_ffn = [mx.zeros((3, self.n_embd), dtype=mx.float32) for _ in range(self.n_visits)]
 
     def ensure_full_capacity(self, needed: int) -> None:
@@ -222,9 +224,17 @@ class Inkling2LoopModel:
                 "wq": q(f"{p}.attn_q", self.attn_bits),
                 "wk": q(f"{p}.attn_k", self.attn_bits),
                 "wv": q(f"{p}.attn_v", self.attn_bits),
-                "wqgr": q_concat([f"{p}.attn_q", f"{p}.attn_gate", f"{p}.attn_rel"], self.attn_bits),
+                "wqgr": q_concat(
+                    [f"{p}.attn_q", f"{p}.attn_gate", f"{p}.attn_rel"], self.attn_bits
+                ),
                 "wqkvgr": q_concat(
-                    [f"{p}.attn_q", f"{p}.attn_k", f"{p}.attn_v", f"{p}.attn_gate", f"{p}.attn_rel"],
+                    [
+                        f"{p}.attn_q",
+                        f"{p}.attn_k",
+                        f"{p}.attn_v",
+                        f"{p}.attn_gate",
+                        f"{p}.attn_rel",
+                    ],
                     self.attn_bits,
                 ),
                 "wo": q(f"{p}.attn_output", self.attn_bits),
@@ -276,12 +286,17 @@ class Inkling2LoopModel:
                     ctrls.append((wd_t, wg_t, wf_t, wd_h16, wgf_h16))
                 ld["loop_ctrls"] = ctrls
             self.layers.append(ld)
-        del raw
         # Materialize all weights before any mx.compile so compiled graphs share leaf buffers
         to_eval: list[mx.array] = [
-            self.token_embd.weight, self.token_embd.scales, self.token_embd.biases,
-            self.output.weight, self.output.scales, self.output.biases,
-            self.token_embd_norm, self.output_norm, self.output_res_query,
+            self.token_embd.weight,
+            self.token_embd.scales,
+            self.token_embd.biases,
+            self.output.weight,
+            self.output.scales,
+            self.output.biases,
+            self.token_embd_norm,
+            self.output_norm,
+            self.output_res_query,
         ]
         for ld in self.layers:
             for v in ld.values():
@@ -303,13 +318,20 @@ class Inkling2LoopModel:
         if block_norms:
             states = mx.stack(block_norms + [cur_norm], axis=1)  # [T, S, D]
         else:
-            return mx.broadcast_to(cur_norm[:, None, :], (cur.shape[0], query.shape[0], self.n_embd))
-        scores = mx.matmul(query[None, :, :], states.transpose(0, 2, 1)) * (1.0 / math.sqrt(self.n_embd))
+            return mx.broadcast_to(
+                cur_norm[:, None, :], (cur.shape[0], query.shape[0], self.n_embd)
+            )
+        scores = mx.matmul(query[None, :, :], states.transpose(0, 2, 1)) * (
+            1.0 / math.sqrt(self.n_embd)
+        )
         probs = mx.softmax(scores, axis=-1)
         return mx.matmul(probs, states)
 
     def _control(
-        self, cur: mx.array, message: mx.array, ctrl_weights: tuple[mx.array, mx.array, mx.array, mx.array, mx.array]
+        self,
+        cur: mx.array,
+        message: mx.array,
+        ctrl_weights: tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
     ) -> mx.array:
         wd_t, wg_t, wf_t, wd_h16, wgf_h16 = ctrl_weights
         if cur.shape[0] >= 16:
@@ -387,16 +409,30 @@ class Inkling2LoopModel:
             k_proj = ld["wk"].matmul(inputs[1])
             v_proj = ld["wv"].matmul(inputs[2])
 
-        k_dyn = None if is_swa else (inputs[1] @ ld["attn_k_conv_proj_T"]).reshape(t_len, self.n_head_kv, 4)
+        k_dyn = (
+            None
+            if is_swa
+            else (inputs[1] @ ld["attn_k_conv_proj_T"]).reshape(t_len, self.n_head_kv, 4)
+        )
         k_cur, xfk = sconv(k_proj, hk, ld["attn_k_conv"], k_dyn)
 
-        v_dyn = None if is_swa else (inputs[2] @ ld["attn_v_conv_proj_T"]).reshape(t_len, self.n_head_kv, 4)
+        v_dyn = (
+            None
+            if is_swa
+            else (inputs[2] @ ld["attn_v_conv_proj_T"]).reshape(t_len, self.n_head_kv, 4)
+        )
         v_cur, xfv = sconv(v_proj, hv, ld["attn_v_conv"], v_dyn)
 
-        q_cur = fused_clip_l2(q_cur.reshape(t_len, self.n_head, self.head_dim), ld["attn_q_clip"], self.qk_clip)
-        k_cur = fused_clip_l2(k_cur.reshape(t_len, self.n_head_kv, self.head_dim), None, self.qk_clip)
+        q_cur = fused_clip_l2(
+            q_cur.reshape(t_len, self.n_head, self.head_dim), ld["attn_q_clip"], self.qk_clip
+        )
+        k_cur = fused_clip_l2(
+            k_cur.reshape(t_len, self.n_head_kv, self.head_dim), None, self.qk_clip
+        )
         v_cur = _rms_norm(v_cur.reshape(t_len, self.n_head_kv, self.head_dim), None, self.rms_eps)
-        r_cur = fused_clip_l2(r_cur.reshape(t_len, self.n_head, self.n_rel), ld["attn_rel_clip"], self.rel_clip)
+        r_cur = fused_clip_l2(
+            r_cur.reshape(t_len, self.n_head, self.n_rel), ld["attn_rel_clip"], self.rel_clip
+        )
 
         if not is_swa:
             q_cur = q_cur * tau
@@ -545,8 +581,10 @@ class Inkling2LoopModel:
                 mode="affine",
             )[:, :, 0, :].astype(mx.float32)
             g, u = mx.split(h, 2, axis=-1)
-            act = (self.situ_beta * mx.tanh(g / self.situ_beta)) * mx.sigmoid(g) * (
-                self.situ_lb * mx.tanh(u / self.situ_lb)
+            act = (
+                (self.situ_beta * mx.tanh(g / self.situ_beta))
+                * mx.sigmoid(g)
+                * (self.situ_lb * mx.tanh(u / self.situ_lb))
             )
             y = mx.gather_qmm(
                 act[:, :, None, :].astype(mx.float16),
@@ -583,7 +621,9 @@ class Inkling2LoopModel:
         t_len = tokens.shape[0]
         t_range = mx.arange(0, t_len, dtype=mx.int32)
         q_pos = start_pos_arr + t_range
-        swa_slots = q_pos % self.n_swa_cap if hasattr(self, "n_swa_cap") else q_pos % (self.n_swa + 128)
+        swa_slots = (
+            q_pos % self.n_swa_cap if hasattr(self, "n_swa_cap") else q_pos % (self.n_swa + 128)
+        )
         full_slots = q_pos
         n_kv_scan_swa = mx.minimum(start_pos_arr + t_len, self.n_swa + 128)
         n_kv_scan_full = start_pos_arr + t_len
@@ -616,10 +656,25 @@ class Inkling2LoopModel:
             kp = swa_pos if is_swa else full_pos
             use_pf_conv = slice_conv_tail and t_len >= 16
             cur_out, kb, vb, xfk, xfv, xfa, xff = self._run_layer_functional(
-                il, ip, cur_in, block_norms,
-                new_k[il], new_v[il], kp, swa_slots, full_slots, n_kv_scan_swa, n_kv_scan_full,
-                new_hk[il], new_hv[il], new_ha[il], new_hf[il],
-                tau, q_pos, msgs, prefill_conv=use_pf_conv,
+                il,
+                ip,
+                cur_in,
+                block_norms,
+                new_k[il],
+                new_v[il],
+                kp,
+                swa_slots,
+                full_slots,
+                n_kv_scan_swa,
+                n_kv_scan_full,
+                new_hk[il],
+                new_hv[il],
+                new_ha[il],
+                new_hf[il],
+                tau,
+                q_pos,
+                msgs,
+                prefill_conv=use_pf_conv,
             )
             new_k[il] = kb
             new_v[il] = vb
@@ -657,7 +712,9 @@ class Inkling2LoopModel:
                 il = (
                     ip
                     if p_idx == 0
-                    else self.n_phys + (p_idx - 1) * (self.loop_end - self.loop_start) + (ip - self.loop_start)
+                    else self.n_phys
+                    + (p_idx - 1) * (self.loop_end - self.loop_start)
+                    + (ip - self.loop_start)
                 )
                 if visit in extract_set:
                     extracted_map[visit] = cur
@@ -694,7 +751,12 @@ class Inkling2LoopModel:
         return (logits, extracted, swa_pos, *new_k, *new_v, *new_hk, *new_hv, *new_ha, *new_hf)
 
     def _get_compiled(
-        self, t_len: int, full_cap: int, extract_layers: tuple[int, ...] | None, return_all_logits: bool, slice_conv_tail: bool
+        self,
+        t_len: int,
+        full_cap: int,
+        extract_layers: tuple[int, ...] | None,
+        return_all_logits: bool,
+        slice_conv_tail: bool,
     ) -> Callable:
         key = (t_len, full_cap, extract_layers, return_all_logits, slice_conv_tail)
         fn = self._compiled_steps.get(key)
@@ -710,9 +772,19 @@ class Inkling2LoopModel:
                 ha_list = list(flat_state[4 * n : 5 * n])
                 hf_list = list(flat_state[5 * n : 6 * n])
                 return self._forward_core(
-                    tokens, start_pos_arr, swa_pos, full_pos,
-                    k_list, v_list, hk_list, hv_list, ha_list, hf_list,
-                    extract_layers, return_all_logits, slice_conv_tail,
+                    tokens,
+                    start_pos_arr,
+                    swa_pos,
+                    full_pos,
+                    k_list,
+                    v_list,
+                    hk_list,
+                    hv_list,
+                    ha_list,
+                    hf_list,
+                    extract_layers,
+                    return_all_logits,
+                    slice_conv_tail,
                 )
 
             self._compiled_steps[key] = compiled_fn
@@ -740,7 +812,9 @@ class Inkling2LoopModel:
 
         # Compile for fixed decode / verify batch sizes (T <= 8); prefill T > 8 runs eager
         if t_len <= 8:
-            fn = self._get_compiled(t_len, cache.full_cap, extract_layers, return_all_logits, slice_conv_tail)
+            fn = self._get_compiled(
+                t_len, cache.full_cap, extract_layers, return_all_logits, slice_conv_tail
+            )
             out = fn(
                 tokens,
                 start_pos_arr,

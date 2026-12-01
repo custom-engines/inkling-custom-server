@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import struct
+
 import mlx.core as mx
 
 _HEADER = r"""
