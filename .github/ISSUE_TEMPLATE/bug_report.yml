@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a correctness or performance problem
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach model weights. Report security issues privately, see SECURITY.md.
+  - type: input
+    id: engine
+    attributes:
+      label: Engine and version
+      placeholder: cem-inkling2-mlx v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [plain, dflash2, auto]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include expected behavior and exact commands.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Trim to the relevant lines.
+      render: shell
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and versions
+      placeholder: M4 Pro 48 GB, macOS 15.2, Python 3.12, MLX 0.32.0
+    validations:
+      required: true

@@ -1,0 +1,25 @@
+CEM — Custom Engines for Models
+cem-inkling2-mlx
+
+Copyright 2026 CEM contributors
+
+This product includes software developed by third parties:
+
+1. llama.cpp (https://github.com/ggml-org/llama.cpp)
+   Licensed under the MIT License.
+   Only `inkling_mlx/dequant.cpp` derives from llama.cpp headers and its ggml
+   dequantization rules. The compiled shim is built from a user-provided
+   llama.cpp checkout; no llama.cpp binary is distributed here.
+
+2. MLX (https://github.com/ml-explore/mlx)
+   Licensed under the MIT License.
+   Used as a runtime dependency. Not redistributed.
+
+3. Inkling-2-Mini model weights and the DFlash2 drafter
+   NOT INCLUDED IN THIS REPOSITORY.
+   Copyright and license belong to the model publisher. You must obtain the
+   weights separately and comply with their license. The Apache-2.0 license on
+   this repository's code does not grant any rights to the weights.
+
+If you redistribute a build of this engine, keep this NOTICE file and verify
+that your use of the model weights is permitted by the weight license.

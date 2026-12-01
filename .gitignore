@@ -1,0 +1,38 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.env
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Models and converted weights (never commit weights)
+models/
+*.gguf
+*.safetensors
+*.safetensors.index.json
+
+# Native build artifacts
+*.dylib
+*.so
+*.o
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp

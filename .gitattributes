@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.dylib binary
+*.gguf binary
+*.safetensors binary

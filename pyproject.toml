@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cem-inkling2-mlx"
+version = "0.1.0"
+description = "Custom MLX + Metal inference engine for Inkling-2-Mini with DFlash2 speculative decoding"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "CEM — Custom Engines for Models" }]
+keywords = ["mlx", "metal", "apple-silicon", "inference", "moe", "speculative-decoding"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: GPU :: Apple Metal",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "mlx>=0.32",
+  "numpy>=2.0",
+  "safetensors>=0.4",
+  "tokenizers>=0.20",
+  "jinja2>=3.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+inkling2-serve = "inkling_mlx.server:main"
+inkling2-convert = "inkling_mlx.convert:main"
+
+[project.urls]
+Homepage = "https://github.com/custom-engines/cem-inkling2-mlx"
+Issues = "https://github.com/custom-engines/cem-inkling2-mlx/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["inkling_mlx"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
